@@ -1,0 +1,11 @@
+__pycache__/
+.pytest_cache/
+.venv/
+.env
+*.pyc
+*.pyo
+*.egg-info/
+web/node_modules/
+web/dist/
+coverage.xml
+.DS_Store
