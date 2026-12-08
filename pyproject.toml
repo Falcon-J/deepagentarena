@@ -21,7 +21,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-llm = [
+# Only needed for the optional paid Claude provider; Ollama and Groq use httpx.
+anthropic = [
   "anthropic>=2.18,<3",
 ]
 test = [

@@ -134,3 +134,59 @@ async def test_claude_analyst_reports_refusal(snapshot):
     client, _ = fake_client(response)
     review = await ClaudeAnalyst(client=client).review(snapshot, [], "price_only")
     assert review.status == "REFUSED" and review.output is None
+
+
+import httpx
+
+from app.analyst.client import OpenAICompatibleAnalyst, parse_json_output
+
+
+def chat_response(content, model="llama3.1:8b"):
+    return httpx.Response(200, json={
+        "model": model,
+        "choices": [{"message": {"content": content}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 800, "completion_tokens": 90},
+    })
+
+
+def test_parse_json_output_strips_reasoning_and_fences():
+    text = '<think>hmm</think>\n```json\n{"signal":"HOLD","confidence":0.5,"rationale":"x","citations":[]}\n```'
+    assert parse_json_output(text).signal == "HOLD"
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_analyst_success(snapshot):
+    facts = build_facts(snapshot, None)
+    body = output_citing(("price.last_close", facts["price.last_close"]), ("price.zscore_20d", facts["price.zscore_20d"]))
+    seen = {}
+
+    def handler(request):
+        seen["body"] = request.content
+        return chat_response(body.model_dump_json())
+
+    analyst = OpenAICompatibleAnalyst("llama3.1:8b", "http://ollama.test/v1", transport=httpx.MockTransport(handler))
+    review = await analyst.review(snapshot, [], "price_only")
+    assert review.status == "COMPLETED" and review.grounding["fully_grounded"]
+    assert review.input_tokens == 800
+    assert b'"json_schema"' in seen["body"]
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_analyst_invalid_json(snapshot):
+    analyst = OpenAICompatibleAnalyst("m", "http://x.test/v1", transport=httpx.MockTransport(lambda r: chat_response("BUY!")))
+    review = await analyst.review(snapshot, [], "price_only")
+    assert review.status == "INVALID_OUTPUT"
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_analyst_stops_on_daily_quota(snapshot):
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        return httpx.Response(429, headers={"retry-after": "3600"}, text="tokens per day exceeded")
+
+    analyst = OpenAICompatibleAnalyst("m", "http://x.test/v1", transport=httpx.MockTransport(handler))
+    review = await analyst.review(snapshot, [], "price_only")
+    assert review.status == "FAILED" and "429" in review.error
+    assert len(calls) == 1

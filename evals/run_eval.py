@@ -9,11 +9,17 @@ Every LLM response is cached under evals/cache/ keyed by model, effort, prompt
 version and the exact prompt text, so a re-run costs nothing and anyone can
 reproduce the published numbers from the committed cache.
 
+Providers (all free except anthropic):
+    ollama  local model, no key, no limits (default)
+    groq    free hosted tier; needs GROQ_API_KEY; daily token cap, so a full
+            run spans a few days. Failed calls are not cached, so re-running
+            the same command resumes where the quota stopped it.
+
 Usage:
-    python -m evals.run_eval --offline                 # baselines only, no API calls
-    python -m evals.run_eval --limit 20                # smoke test on 20 cases
-    python -m evals.run_eval                           # full run, both variants
-    python -m evals.run_eval --model claude-haiku-5-5  # compare another model
+    python -m evals.run_eval --offline                          # baselines only
+    python -m evals.run_eval --limit 20                         # smoke test, local Ollama
+    python -m evals.run_eval                                    # full run, local Ollama
+    python -m evals.run_eval --provider groq --rpm 25 --tpm 7000
 """
 from __future__ import annotations
 
@@ -21,6 +27,7 @@ import argparse
 import asyncio
 import hashlib
 import json
+from time import monotonic
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -91,6 +98,31 @@ def run_agents(snapshot: MarketSnapshot) -> list[AgentSignal]:
     return signals
 
 
+class RateLimiter:
+    """Spaces requests to stay under a provider's requests- and tokens-per-minute caps."""
+
+    def __init__(self, rpm: float | None = None, tpm: float | None = None) -> None:
+        self.rpm, self.tpm = rpm, tpm
+        self.lock = asyncio.Lock()
+        self.next_slot = 0.0
+
+    async def wait(self, estimated_tokens: int) -> None:
+        if not self.rpm and not self.tpm:
+            return
+        interval = max(60 / self.rpm if self.rpm else 0, estimated_tokens * 60 / self.tpm if self.tpm else 0)
+        async with self.lock:
+            now = monotonic()
+            delay = max(0.0, self.next_slot - now)
+            self.next_slot = max(now, self.next_slot) + interval
+        if delay:
+            await asyncio.sleep(delay)
+
+
+def estimate_tokens(user_prompt: str) -> int:
+    # About 4 characters per token, plus the system prompt, schema and answer.
+    return (len(SYSTEM_PROMPT) + len(user_prompt)) // 4 + 700
+
+
 def cache_key(model: str, effort: str, variant: str, user_prompt: str) -> str:
     material = json.dumps([model, effort, prompt_version(variant), SYSTEM_PROMPT, user_prompt])
     return hashlib.sha256(material.encode()).hexdigest()[:24]
@@ -98,13 +130,15 @@ def cache_key(model: str, effort: str, variant: str, user_prompt: str) -> str:
 
 async def review_with_cache(
     analyst: Analyst, effort: str, snapshot: MarketSnapshot, signals: list[AgentSignal], variant: str,
-    semaphore: asyncio.Semaphore, use_cache: bool = True,
+    semaphore: asyncio.Semaphore, use_cache: bool = True, limiter: RateLimiter | None = None,
 ) -> tuple[AnalystReview, bool]:
     _, user_prompt = build_request(snapshot, signals, variant)
     path = CACHE / f"{cache_key(analyst.model, effort, variant, user_prompt)}.json"
     if use_cache and path.exists():
         return AnalystReview.model_validate_json(path.read_text()), True
     async with semaphore:
+        if limiter:
+            await limiter.wait(estimate_tokens(user_prompt))
         review = await analyst.review(snapshot, signals, variant)
     if use_cache and review.status != "FAILED":  # do not cache transient errors
         CACHE.mkdir(parents=True, exist_ok=True)
@@ -167,7 +201,7 @@ def score_llm(reviews: list[AnalystReview], cases: list[dict], aggregator: list[
 
 async def evaluate(
     cases: list[dict], analyst: Analyst | None, effort: str, variants: tuple[str, ...] = VARIANTS,
-    concurrency: int = 8, use_cache: bool = True,
+    concurrency: int = 8, use_cache: bool = True, limiter: RateLimiter | None = None,
 ) -> dict:
     snapshots = [to_snapshot(case) for case in cases]
     signals = [run_agents(snapshot) for snapshot in snapshots]
@@ -186,7 +220,7 @@ async def evaluate(
         semaphore = asyncio.Semaphore(concurrency)
         for variant in variants:
             outcomes = await asyncio.gather(
-                *(review_with_cache(analyst, effort, snap, sig, variant, semaphore, use_cache)
+                *(review_with_cache(analyst, effort, snap, sig, variant, semaphore, use_cache, limiter)
                   for snap, sig in zip(snapshots, signals))
             )
             reviews = [review for review, _ in outcomes]
@@ -259,6 +293,9 @@ def to_markdown(report: dict) -> str:
                 f"{_fmt(s['brier'])} | {_fmt(s['ece'])} | {_fmt(s['agreement_with_aggregator'], pct=True)} | "
                 f"${s['cost_per_1k_reviews_usd']:.2f} | {lat} |"
             )
+    failed = sum(s.get("status_counts", {}).get("FAILED", 0) for s in report["systems"].values())
+    if failed:
+        lines += ["", f"**Incomplete run:** {failed} reviews failed and were scored as HOLD. Re-run to resume before quoting these numbers."]
     if report["comparisons"]:
         lines += ["", "| Comparison | Accuracy delta | 95% bootstrap CI |", "| --- | ---: | ---: |"]
         for name, c in report["comparisons"].items():
@@ -269,11 +306,15 @@ def to_markdown(report: dict) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--model", default="claude-opus-5-5")
-    parser.add_argument("--effort", default="low")
+    parser.add_argument("--provider", default="ollama", choices=("ollama", "groq", "anthropic"))
+    parser.add_argument("--model", help="defaults: ollama llama3.1:8b, groq openai/gpt-oss-20b")
+    parser.add_argument("--base-url", help="override the provider's endpoint")
+    parser.add_argument("--effort", default="low", help="anthropic only")
+    parser.add_argument("--rpm", type=float, help="max requests per minute")
+    parser.add_argument("--tpm", type=float, help="max tokens per minute (estimated)")
     parser.add_argument("--variants", nargs="+", default=list(VARIANTS), choices=VARIANTS)
     parser.add_argument("--limit", type=int)
-    parser.add_argument("--concurrency", type=int, default=8)
+    parser.add_argument("--concurrency", type=int, default=2)
     parser.add_argument("--offline", action="store_true", help="baselines only; make no API calls")
     parser.add_argument("--no-cache", action="store_true")
     parser.add_argument("--name", help="results file name (default: model-effort or 'baselines')")
@@ -282,13 +323,15 @@ def main() -> None:
     cases = load_cases(limit=args.limit)
     analyst = None
     if not args.offline:
-        from app.analyst.client import ClaudeAnalyst
+        from app.analyst.client import build_analyst
 
-        analyst = ClaudeAnalyst(model=args.model, effort=args.effort)
+        analyst = build_analyst(args.provider, model=args.model, base_url=args.base_url, effort=args.effort)
+    limiter = RateLimiter(args.rpm, args.tpm)
     report = asyncio.run(
-        evaluate(cases, analyst, args.effort, tuple(args.variants), args.concurrency, not args.no_cache)
+        evaluate(cases, analyst, args.effort, tuple(args.variants), args.concurrency, not args.no_cache, limiter)
     )
-    name = args.name or ("baselines" if args.offline else f"{args.model}-{args.effort}")
+    slug = (analyst.model if analyst else "").replace("/", "_").replace(":", "_")
+    name = args.name or ("baselines" if args.offline else f"{args.provider}-{slug}")
     if args.limit:
         name += f"-n{args.limit}"
     RESULTS.mkdir(parents=True, exist_ok=True)
@@ -297,6 +340,10 @@ def main() -> None:
     (RESULTS / f"{name}.md").write_text(markdown + "\n")
     print(markdown)
     print(f"\nwrote {RESULTS / name}.json and .md")
+    failed = sum(s.get("status_counts", {}).get("FAILED", 0) for s in report["systems"].values())
+    if failed:
+        print(f"\n{failed} reviews failed (often a free-tier quota). They were not cached: "
+              "run the same command again later to resume, then the table is complete.")
 
 
 if __name__ == "__main__":

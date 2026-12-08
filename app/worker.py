@@ -20,10 +20,16 @@ async def run_worker() -> None:
     repository = RunRepository(database.sessions)
     analyst = None
     if settings.analyst_enabled:
-        from app.analyst.client import ClaudeAnalyst
+        from app.analyst.client import build_analyst
 
-        analyst = ClaudeAnalyst(model=settings.analyst_model, effort=settings.analyst_effort)
-        logger.info("analyst_enabled model=%s effort=%s", settings.analyst_model, settings.analyst_effort)
+        analyst = build_analyst(
+            settings.analyst_provider,
+            model=settings.analyst_model,
+            base_url=settings.analyst_base_url,
+            api_key=settings.analyst_api_key,
+            effort=settings.analyst_effort,
+        )
+        logger.info("analyst_enabled provider=%s model=%s", settings.analyst_provider, analyst.model)
     orchestrator = ArenaOrchestrator(repository, settings, analyst=analyst)
     logger.info("worker_started")
     try:

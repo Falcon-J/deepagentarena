@@ -2,8 +2,6 @@
 reviews and eval results stay attributable to the exact prompt that produced them."""
 from __future__ import annotations
 
-import json
-
 SYSTEM_PROMPT = """You are a market analyst reviewing one anonymised asset. You return a 5-trading-day view: BUY if you expect the price to rise more than 1.5%, SELL if you expect it to fall more than 1.5%, otherwise HOLD.
 
 You receive a FACTS table of precomputed values and, depending on the variant, the outputs of fifteen rule-based strategy agents. Base your view only on this input. You do not know the asset's name or the dates, so do not guess them.
@@ -29,8 +27,8 @@ def prompt_version(variant: str) -> str:
 
 def build_user_prompt(facts: dict[str, float], closes: list[float], agent_reasons: dict[str, str] | None) -> str:
     sections = [
-        "FACTS (cite by key):",
-        json.dumps(facts, indent=1, sort_keys=True),
+        "FACTS (cite by key; key = value):",
+        *(f"{key} = {value}" for key, value in sorted(facts.items())),
         "",
         f"LAST {len(closes)} CLOSES, oldest first (context only, do not cite):",
         ", ".join(f"{close:.2f}" for close in closes),

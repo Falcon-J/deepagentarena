@@ -14,8 +14,12 @@ class Settings(BaseSettings):
     agent_max_attempts: int = 2
     credential_ttl_seconds: int = 900
     # Optional LLM analyst. Off by default so the default path needs no credentials.
+    # Providers: "ollama" (local, free), "groq" (free hosted tier), "anthropic" (paid).
     analyst_enabled: bool = False
-    analyst_model: str = "claude-opus-5-5"
+    analyst_provider: str = "ollama"
+    analyst_model: str | None = None
+    analyst_base_url: str | None = None
+    analyst_api_key: str | None = None
     analyst_effort: str = "low"
     analyst_timeout_seconds: float = 120.0
 

@@ -42,3 +42,16 @@ async def test_harness_scores_baselines_and_llm_variants():
     assert llm["fully_grounded_rate"] == 1.0
     assert "llm:with_agents vs aggregator" in report["comparisons"]
     assert "| llm:price_only |" in to_markdown(report)
+
+
+@pytest.mark.asyncio
+async def test_rate_limiter_spaces_requests():
+    import asyncio
+    from time import monotonic
+
+    from evals.run_eval import RateLimiter
+
+    limiter = RateLimiter(rpm=600)  # one slot every 0.1 s
+    started = monotonic()
+    await asyncio.gather(*(limiter.wait(100) for _ in range(4)))
+    assert monotonic() - started >= 0.29
