@@ -67,8 +67,8 @@ citations   2-6 entries of {key, value} copied from FACTS
 
 Design choices:
 
-* **Free by default, provider-agnostic.** One adapter speaks the OpenAI chat-completions protocol, so the same code runs against a local model through **Ollama** (free, no key, no limits) or the **Groq free tier**. An optional Claude adapter exists for paid comparisons. Pick with `ANALYST_PROVIDER=ollama|groq|anthropic`.
-* **Constrained, validated output.** The request carries the Pydantic JSON schema (`response_format: json_schema`), and the answer is validated again with Pydantic after stripping any reasoning tags or code fences. Anything that still fails is recorded as `INVALID_OUTPUT`, and it's never dropped. Small local models fail here more often than large hosted ones, and the eval measures that.
+* **Free by default, provider-agnostic.** One adapter speaks the OpenAI chat-completions protocol. The same code therefore runs against **Ollama Cloud** (the default: a free account and no install), a local Ollama model, or the **Groq free tier**. An optional Claude adapter exists for paid comparisons. Pick with `ANALYST_PROVIDER=ollama|groq|anthropic`.
+* **Validated output.** Where the provider supports it, the request carries the Pydantic JSON schema as a constrained-output format. Where it doesn't, as on Ollama Cloud, the schema goes into the prompt instead. Either way, the answer is validated with Pydantic after stripping any reasoning tags or code fences. Anything that still fails is recorded as `INVALID_OUTPUT`, and it's never dropped. How often a model fails here is one of the things the eval measures.
 * **Mechanical grounding check.** Each citation must name a key that exists in FACTS, and its value must match the computed one within rounding tolerance (`app/analyst/grounding.py`). A made-up key or a wrong number counts as a hallucinated citation. This is a deterministic check, not an LLM judge.
 * **Advisory only.** The analyst never changes the audited aggregate decision. If it times out or the provider is down, the run still completes and the review is stored as `FAILED`.
 * **Fully audited.** The `analyst_reviews` table stores the model requested, the model the provider reports serving it, the prompt version, output, citations, grounding report, tokens and latency. The `analyst_completed` event is written before `run_completed`, so live clients always see it.
@@ -105,26 +105,23 @@ Accuracy differences between systems come with paired 95% bootstrap intervals, s
 
 Every LLM response is cached under `evals/cache/`, keyed by model, prompt version and exact prompt text. Re-running costs nothing, and anyone can reproduce the published table from the committed cache. Failed calls are not cached, so when a free-tier quota stops a run, running the same command again resumes from where it stopped.
 
-**Option A: local and free (Ollama).** No account, no key, no limits. An 8B model needs about 5 GB of RAM. The full run is 400 reviews: about 30-60 minutes on a recent laptop CPU, faster with a GPU or Apple Silicon.
+**Default: Ollama Cloud (free account, nothing to install).** Sign up at ollama.com (no card), create a key under Settings → API keys, and run:
 
 ```bash
-# install Ollama from https://ollama.com, then:
-ollama pull llama3.1:8b
 pip install -e ".[test]"
-python -m evals.run_eval --offline          # baselines only
-python -m evals.run_eval --limit 20         # smoke test
-python -m evals.run_eval                    # full run, both variants
-python -m evals.run_eval --model qwen2.5:7b # compare another local model
+export OLLAMA_API_KEY=...
+python -m evals.run_eval --offline          # baselines only, no API calls
+python -m evals.run_eval --limit 5          # smoke test
+python -m evals.run_eval --sample 60        # 60 cases spread over all tickers and dates
+python -m evals.run_eval                    # all 200 cases, both variants
+python -m evals.run_eval --model <other-cloud-model>   # compare another hosted model
 ```
 
-**Option B: hosted free tier (Groq).** You need a free key from console.groq.com. The free plan caps tokens per minute and per day; for `openai/gpt-oss-20b` that was 8K tokens per minute and 200K per day as of December 2026. A full run uses roughly 500K tokens, so it takes about three days of quota. The rate limiter stays under the per-minute cap, and a re-run resumes from the cache.
+The default model is `gpt-oss:120b`; see ollama.com/search?c=cloud for the current list. Ollama Cloud models don't support constrained output, so the JSON schema goes into the system prompt, and the answer is validated with Pydantic. That makes schema validity a real metric here rather than a guarantee. Ollama doesn't publish its free-plan limits (it uses session and weekly usage caps), so start with `--sample 60`. If a run stops on a quota, re-running the same command resumes from the cache.
 
-```bash
-export GROQ_API_KEY=...
-python -m evals.run_eval --provider groq --rpm 25 --tpm 7000
-```
+**Alternatives:** `--provider ollama` runs a local model with no limits. `--provider groq` uses Groq's free tier (`GROQ_API_KEY`; about 200K tokens per day, so `--sample 60 --rpm 25 --tpm 7000` fits in one day). `--provider anthropic` is the paid option.
 
-To enable the analyst in the running app, set `ANALYST_ENABLED=true` (plus `ANALYST_PROVIDER=groq` and `GROQ_API_KEY` for Groq) before `docker compose up`. The worker reaches an Ollama server on the host through `host.docker.internal`.
+To enable the analyst in the running app, set `ANALYST_ENABLED=true` and `OLLAMA_API_KEY` before `docker compose up`. Set `ANALYST_PROVIDER` to use a different provider.
 
 ### Results
 
@@ -223,7 +220,7 @@ CI runs unit tests, a PostgreSQL integration test, a real LangGraph concurrency 
 ## Resume claims after CI passes
 
 * Built an evaluation harness for an LLM trading analyst over 200 leakage-controlled historical cases labelled by realised forward returns. It measures schema validity, citation grounding against stored data, calibration (Brier/ECE), cost and latency, with paired bootstrap confidence intervals against a 15-agent rule-based baseline and a trivial baseline. Fill in the headline numbers from `evals/results/` once the full run is done.
-* Added a provider-agnostic LLM analyst node (local Ollama or hosted free tier) to a LangGraph pipeline, using JSON-schema constrained output and a deterministic hallucination check on every cited figure. Each review is persisted with its prompt version, served model, tokens and latency, and analyst failures are isolated so they never affect the audited decision.
+* Added a provider-agnostic LLM analyst node (Ollama Cloud, local Ollama or Groq) to a LangGraph pipeline, using schema-validated JSON output and a deterministic hallucination check on every cited figure. Each review is persisted with its prompt version, served model, tokens and latency, and analyst failures are isolated so they never affect the audited decision.
 * Engineered a configuration-driven coordination layer executing 15 strategy agents concurrently through LangGraph fan-out and typed shared state, with retries, failure isolation, and quorum-based completion.
 * Built an auditable decision pipeline persisting market snapshots, per-agent outputs, weighted contributions, and aggregation versions in PostgreSQL, enabling deterministic replay of every result.
 * Implemented TTL-bound encrypted in-memory credential handling for two market-data providers and streamed ordered execution events across multiple React Flow sessions through WebSockets with reconnect replay.

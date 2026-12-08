@@ -10,16 +10,18 @@ version and the exact prompt text, so a re-run costs nothing and anyone can
 reproduce the published numbers from the committed cache.
 
 Providers (all free except anthropic):
-    ollama  local model, no key, no limits (default)
+    ollama_cloud  Ollama's hosted models; free account and OLLAMA_API_KEY (default)
+    ollama  local model, no key, no limits
     groq    free hosted tier; needs GROQ_API_KEY; daily token cap, so a full
             run spans a few days. Failed calls are not cached, so re-running
             the same command resumes where the quota stopped it.
 
 Usage:
     python -m evals.run_eval --offline                          # baselines only
-    python -m evals.run_eval --limit 20                         # smoke test, local Ollama
-    python -m evals.run_eval                                    # full run, local Ollama
-    python -m evals.run_eval --provider groq --rpm 25 --tpm 7000
+    python -m evals.run_eval --limit 5                          # smoke test, Ollama Cloud
+    python -m evals.run_eval --sample 60                        # representative subset
+    python -m evals.run_eval                                    # full run, Ollama Cloud
+    python -m evals.run_eval --provider groq --sample 60 --rpm 25 --tpm 7000   # fits one day's free quota
 """
 from __future__ import annotations
 
@@ -55,9 +57,23 @@ PRICES = {
 }
 
 
-def load_cases(path: Path = CASES, limit: int | None = None) -> list[dict]:
+def load_cases(path: Path = CASES, limit: int | None = None, sample: int | None = None) -> list[dict]:
+    """--limit takes the first N cases (fast smoke test, first tickers only).
+    --sample takes N cases spread evenly over every ticker and period, so a
+    smaller run is still representative; it is deterministic, so repeat runs
+    hit the same cases and the same cache entries."""
     with path.open() as handle:
         cases = [json.loads(line) for line in handle if line.strip()]
+    if sample and sample < len(cases):
+        by_ticker: dict[str, list[dict]] = {}
+        for case in cases:
+            by_ticker.setdefault(case["source"]["ticker"], []).append(case)
+        per_ticker = max(1, sample // len(by_ticker))
+        picked = []
+        for group in by_ticker.values():
+            step = len(group) / per_ticker
+            picked += [group[int(i * step)] for i in range(per_ticker)]
+        return picked[:sample]
     return cases[:limit] if limit else cases
 
 
@@ -306,21 +322,22 @@ def to_markdown(report: dict) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--provider", default="ollama", choices=("ollama", "groq", "anthropic"))
-    parser.add_argument("--model", help="defaults: ollama llama3.1:8b, groq openai/gpt-oss-20b")
+    parser.add_argument("--provider", default="ollama_cloud", choices=("ollama_cloud", "ollama", "groq", "anthropic"))
+    parser.add_argument("--model", help="defaults: ollama_cloud gpt-oss:120b, ollama llama3.1:8b, groq openai/gpt-oss-20b")
     parser.add_argument("--base-url", help="override the provider's endpoint")
     parser.add_argument("--effort", default="low", help="anthropic only")
     parser.add_argument("--rpm", type=float, help="max requests per minute")
     parser.add_argument("--tpm", type=float, help="max tokens per minute (estimated)")
     parser.add_argument("--variants", nargs="+", default=list(VARIANTS), choices=VARIANTS)
-    parser.add_argument("--limit", type=int)
+    parser.add_argument("--limit", type=int, help="first N cases (smoke test)")
+    parser.add_argument("--sample", type=int, help="N cases spread over all tickers and dates")
     parser.add_argument("--concurrency", type=int, default=2)
     parser.add_argument("--offline", action="store_true", help="baselines only; make no API calls")
     parser.add_argument("--no-cache", action="store_true")
     parser.add_argument("--name", help="results file name (default: model-effort or 'baselines')")
     args = parser.parse_args()
 
-    cases = load_cases(limit=args.limit)
+    cases = load_cases(limit=args.limit, sample=args.sample)
     analyst = None
     if not args.offline:
         from app.analyst.client import build_analyst
@@ -334,6 +351,8 @@ def main() -> None:
     name = args.name or ("baselines" if args.offline else f"{args.provider}-{slug}")
     if args.limit:
         name += f"-n{args.limit}"
+    if args.sample:
+        name += f"-s{args.sample}"
     RESULTS.mkdir(parents=True, exist_ok=True)
     (RESULTS / f"{name}.json").write_text(json.dumps(report, indent=1, default=str))
     markdown = to_markdown(report)

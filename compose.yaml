@@ -32,7 +32,8 @@ services:
     environment:
       DATABASE_URL: postgresql+asyncpg://agentarena:agentarena@postgres:5432/agentarena
       ANALYST_ENABLED: ${ANALYST_ENABLED:-false}
-      ANALYST_PROVIDER: ${ANALYST_PROVIDER:-ollama}
+      ANALYST_PROVIDER: ${ANALYST_PROVIDER:-ollama_cloud}
+      OLLAMA_API_KEY: ${OLLAMA_API_KEY:-}
       ANALYST_MODEL: ${ANALYST_MODEL:-}
       # Reaches an Ollama server running on the host machine.
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434/v1}

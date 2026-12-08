@@ -190,3 +190,33 @@ async def test_openai_compatible_analyst_stops_on_daily_quota(snapshot):
     review = await analyst.review(snapshot, [], "price_only")
     assert review.status == "FAILED" and "429" in review.error
     assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_ollama_cloud_puts_schema_in_prompt_and_sends_key(snapshot, monkeypatch):
+    from app.analyst.client import build_analyst
+
+    monkeypatch.setenv("OLLAMA_API_KEY", "test-key")
+    analyst = build_analyst("ollama_cloud")
+    seen = {}
+
+    def handler(request):
+        seen["auth"] = request.headers.get("authorization")
+        seen["body"] = request.content
+        return chat_response('{"signal":"HOLD","confidence":0.5,"rationale":"x","citations":[]}')
+
+    real = analyst.client
+    analyst.client = httpx.AsyncClient(base_url=real.base_url, headers=real.headers, transport=httpx.MockTransport(handler))
+    review = await analyst.review(snapshot, [], "price_only")
+    assert review.status == "COMPLETED"
+    assert seen["auth"] == "Bearer test-key"
+    assert b"response_format" not in seen["body"] and b"JSON schema" in seen["body"]
+    assert str(real.base_url).startswith("https://ollama.com/v1")
+
+
+def test_hosted_provider_without_key_fails_clearly(monkeypatch):
+    from app.analyst.client import build_analyst
+
+    monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+    with pytest.raises(ValueError, match="OLLAMA_API_KEY"):
+        build_analyst("ollama_cloud")

@@ -126,8 +126,13 @@ class ClaudeAnalyst:
 PROVIDER_DEFAULTS = {
     # Free and local: runs on your own machine, no key, no rate limit.
     "ollama": {"base_url": os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1"), "model": "llama3.1:8b"},
+    # Ollama's hosted models: free account, no card, no local install. Needs OLLAMA_API_KEY.
+    # Cloud models do not support constrained output, so the schema goes in the prompt instead.
+    "ollama_cloud": {"base_url": "https://ollama.com/v1", "model": "gpt-oss:120b", "key_env": "OLLAMA_API_KEY",
+                     "structured": False, "key_url": "https://ollama.com/settings/keys"},
     # Free hosted tier (no card needed); see README for its daily token cap.
-    "groq": {"base_url": "https://api.groq.com/openai/v1", "model": "openai/gpt-oss-20b"},
+    "groq": {"base_url": "https://api.groq.com/openai/v1", "model": "openai/gpt-oss-20b", "key_env": "GROQ_API_KEY",
+             "key_url": "https://console.groq.com/keys"},
 }
 
 _THINK = re.compile(r"<think>.*?</think>", re.DOTALL)
@@ -153,8 +158,12 @@ class OpenAICompatibleAnalyst:
         timeout: float = 180.0,
         max_retries: int = 4,
         transport: httpx.AsyncBaseTransport | None = None,
+        extra_body: dict | None = None,
+        structured: bool = True,
     ) -> None:
         self.model = model
+        self.extra_body = extra_body or {}
+        self.structured = structured
         self.max_retries = max_retries
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         self.client = httpx.AsyncClient(base_url=base_url.rstrip("/"), headers=headers, timeout=timeout, transport=transport)
@@ -167,18 +176,18 @@ class OpenAICompatibleAnalyst:
     ) -> AnalystReview:
         facts, user_prompt = build_request(snapshot, signals, variant)
         base = {"model": self.model, "prompt_version": prompt_version(variant)}
+        schema = AnalystOutput.model_json_schema()
+        system = SYSTEM_PROMPT + "\n\nAnswer with a single JSON object only."
+        if not self.structured:
+            system += " It must match this JSON schema:\n" + json.dumps(schema)
         body = {
             "model": self.model,
             "temperature": 0,
-            "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT + "\n\nAnswer with a single JSON object only."},
-                {"role": "user", "content": user_prompt},
-            ],
-            "response_format": {
-                "type": "json_schema",
-                "json_schema": {"name": "analyst_output", "schema": AnalystOutput.model_json_schema()},
-            },
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user_prompt}],
+            **self.extra_body,
         }
+        if self.structured:
+            body["response_format"] = {"type": "json_schema", "json_schema": {"name": "analyst_output", "schema": schema}}
         started = monotonic()
         response = None
         for attempt in range(self.max_retries + 1):
@@ -236,10 +245,14 @@ def build_analyst(
     if provider == "anthropic":
         return ClaudeAnalyst(model=model or "claude-opus-5-5", effort=effort)
     if provider not in PROVIDER_DEFAULTS:
-        raise ValueError(f"unknown analyst provider {provider!r}; use ollama, groq or anthropic")
+        raise ValueError(f"unknown analyst provider {provider!r}; use {', '.join([*PROVIDER_DEFAULTS, 'anthropic'])}")
     defaults = PROVIDER_DEFAULTS[provider]
-    if provider == "groq" and not api_key:
-        api_key = os.getenv("GROQ_API_KEY")
+    if "key_env" in defaults and not api_key:
+        api_key = os.getenv(defaults["key_env"])
         if not api_key:
-            raise ValueError("GROQ_API_KEY is not set (free key: https://console.groq.com/keys)")
-    return OpenAICompatibleAnalyst(model or defaults["model"], base_url or defaults["base_url"], api_key)
+            raise ValueError(f"{defaults['key_env']} is not set (free key: {defaults['key_url']})")
+    model = model or defaults["model"]
+    # gpt-oss models reason before answering; low effort keeps free-tier token use down.
+    extra = {"reasoning_effort": "low"} if provider == "groq" and model.startswith("openai/gpt-oss") else None
+    return OpenAICompatibleAnalyst(model, base_url or defaults["base_url"], api_key, extra_body=extra,
+                                   structured=defaults.get("structured", True))
