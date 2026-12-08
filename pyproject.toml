@@ -21,6 +21,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+llm = [
+  "anthropic>=2.18,<3",
+]
 test = [
   "pytest>=9,<10",
   "pytest-asyncio>=1.0,<2",

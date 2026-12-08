@@ -7,8 +7,10 @@ from sqlalchemy import delete, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.analyst.client import AnalystReview
 from app.database import (
     AgentExecutionRow,
+    AnalystReviewRow,
     DecisionContributionRow,
     MarketSnapshotRow,
     RunEventRow,
@@ -290,6 +292,43 @@ class RunRepository:
                 },
             )
 
+    async def record_analyst_review(self, run_id: str, review: AnalystReview) -> None:
+        output = review.output
+        async with self.sessions() as session, session.begin():
+            run = await self._lock_run(session, run_id)
+            await session.execute(delete(AnalystReviewRow).where(AnalystReviewRow.run_id == run_id))
+            session.add(
+                AnalystReviewRow(
+                    id=new_id("review"),
+                    run_id=run_id,
+                    model=review.model,
+                    served_by=review.served_by,
+                    prompt_version=review.prompt_version,
+                    status=review.status,
+                    signal=output.signal if output else None,
+                    confidence=Decimal(str(round(output.confidence, 4))) if output else None,
+                    rationale=output.rationale if output else None,
+                    citations=[item.model_dump() for item in output.citations] if output else None,
+                    grounding=review.grounding,
+                    input_tokens=review.input_tokens,
+                    output_tokens=review.output_tokens,
+                    latency_ms=review.latency_ms,
+                    error_message=review.error,
+                )
+            )
+            await self._append_event_locked(
+                session,
+                run,
+                event_type="analyst_completed",
+                node_id="analyst",
+                payload={
+                    "status": review.status,
+                    "signal": output.signal if output else None,
+                    "grounding_score": review.grounding["score"] if review.grounding else None,
+                    "latency_ms": review.latency_ms,
+                },
+            )
+
     async def fail_run(self, run_id: str, message: str) -> None:
         async with self.sessions() as session, session.begin():
             run = await self._lock_run(session, run_id)
@@ -317,6 +356,7 @@ class RunRepository:
                     .order_by(AgentExecutionRow.agent_id)
                 )
             ).all()
+            review = await session.scalar(select(AnalystReviewRow).where(AnalystReviewRow.run_id == run_id))
             return {
                 "run_id": run.id,
                 "client_request_id": run.client_request_id,
@@ -349,6 +389,23 @@ class RunRepository:
                     }
                     for agent in agents
                 ],
+                "analyst": None
+                if review is None
+                else {
+                    "model": review.model,
+                    "served_by": review.served_by,
+                    "prompt_version": review.prompt_version,
+                    "status": review.status,
+                    "signal": review.signal,
+                    "confidence": str(review.confidence) if review.confidence is not None else None,
+                    "rationale": review.rationale,
+                    "citations": review.citations,
+                    "grounding": review.grounding,
+                    "input_tokens": review.input_tokens,
+                    "output_tokens": review.output_tokens,
+                    "latency_ms": review.latency_ms,
+                    "error_message": review.error_message,
+                },
             }
 
     async def get_explanation(self, run_id: str) -> dict:

@@ -1,6 +1,8 @@
 # DeepAgentArena
 
-DeepAgentArena is a small, auditable multi-agent trading **analysis** orchestrator. It executes 15 configured strategy agents across five deterministic strategy implementations and renders their real backend state as a React Flow graph.
+DeepAgentArena is a small, auditable multi-agent trading **analysis** orchestrator. It executes 15 configured strategy agents across five deterministic strategy implementations, optionally adds an LLM analyst whose every cited number is checked against stored data, and renders their real backend state as a React Flow graph.
+
+The AI engineering focus of the project is **evaluation**: an offline harness measures, on 200 labelled historical windows, whether the LLM analyst is schema-valid, grounded, calibrated and actually better than the rule-based agents and a trivial baseline. See [LLM analyst and evaluation](#llm-analyst-and-evaluation).
 
 The application does not place trades. Synthetic runs are clearly labelled. Live runs only fetch and persist market snapshots from optional provider adapters.
 
@@ -32,6 +34,10 @@ PostgreSQL ◄──────── separate worker
                     15 strategy agents
                            │
                     deterministic aggregate
+                           │
+              optional LLM analyst (advisory, grounded)
+                           │
+                     run completed
 ```
 
 ## Agent matrix
@@ -45,6 +51,79 @@ PostgreSQL ◄──────── separate worker
 | Risk | 1 | 1 | 1 |
 
 This produces fifteen independently tracked agent executions while keeping one reusable interface per strategy.
+
+## LLM analyst and evaluation
+
+### The analyst
+
+When `ANALYST_ENABLED=true`, the LangGraph gets one extra node between the deterministic aggregate and run completion (`app/analyst/`). It sends Claude a **FACTS table**: named values computed from the stored snapshot (5-day return, 20-day z-score, volatility, drawdown and so on), plus each agent's signal and confidence. It also sends the agents' reasons. It asks for a structured answer with these fields:
+
+```text
+signal      BUY | HOLD | SELL
+confidence  probability the signal is correct
+rationale   2-4 sentences
+citations   2-6 entries of {key, value} copied from FACTS
+```
+
+Design choices:
+
+* **Structured outputs** (`messages.parse` with a Pydantic schema) so the response is valid JSON by construction. Any remaining failure is recorded as `INVALID_OUTPUT`; nothing is silently dropped.
+* **Mechanical grounding check.** Each citation must name a key that exists in FACTS, and its value must match the computed one within rounding tolerance (`app/analyst/grounding.py`). A made-up key or a wrong number counts as a hallucinated citation. This is a deterministic check, not an LLM judge.
+* **Advisory only.** The analyst never changes the audited aggregate decision. If it times out or the provider is down, the run still completes and the review is stored as `FAILED`.
+* **Fully audited.** The `analyst_reviews` table stores the model requested, the model that served the request, the prompt version, output, citations, grounding report, tokens and latency. The `analyst_completed` event is written before `run_completed`, so live clients always see it.
+* **Versioned prompts.** Any wording change bumps the version string, so stored reviews and eval results always point to the exact prompt that produced them.
+
+### The eval set
+
+`evals/build_dataset.py` builds 200 cases from real daily S&P 500 prices (10 large caps across sectors, 2013-2018, public dataset). Each case is a 60-bar window. Its label is the **realised forward 5-day return**: BUY above +1.5%, SELL below -1.5%, otherwise HOLD. The labels are objective, so no hand-labelling is needed. Forward horizons never overlap within a ticker.
+
+**Leakage control.** These dates fall inside any modern model's training data, so the model could recall what happened next. To prevent that, every case is anonymised before it reaches a prompt: the ticker becomes `ASSET`, dates become day offsets, and prices are rescaled so the window starts at 100.
+
+### The harness
+
+`python -m evals.run_eval` scores four systems on the same cases:
+
+| System | What it is |
+| --- | --- |
+| `always_hold` | Trivial majority-class baseline |
+| `aggregator` | The existing 15-agent weighted vote |
+| `llm:with_agents` | The analyst with the price facts and all agent outputs |
+| `llm:price_only` | Ablation: the same analyst without the agents |
+
+It reports these metrics:
+
+* Accuracy and macro-F1.
+* Directional hit rate: of the BUY or SELL calls made, the share where the price moved that way.
+* Long-short return: the mean 5-day return after BUY calls minus that after SELL calls.
+* Schema-valid rate, fully-grounded rate, citation accuracy and hallucinated-citation count.
+* Brier score and expected calibration error of the stated confidence.
+* Agreement with the aggregator.
+* Cost per 1,000 reviews, and p50/p95 latency.
+
+Accuracy differences between systems come with paired 95% bootstrap intervals, so a gap of a few points on 200 cases is not reported as a win.
+
+Every LLM response is cached under `evals/cache/`, keyed by model, effort, prompt version and exact prompt text. Re-running is free, and anyone can reproduce the published table from the committed cache.
+
+```bash
+pip install -e ".[llm,test]"
+python -m evals.run_eval --offline          # baselines only, no API calls
+python -m evals.run_eval --limit 20         # smoke test (needs ANTHROPIC_API_KEY)
+python -m evals.run_eval                    # full run, both variants
+python -m evals.run_eval --model claude-haiku-5-5   # compare a cheaper model
+```
+
+### Results
+
+Baselines (deterministic, reproducible with `--offline`):
+
+| System | Accuracy | Macro-F1 | Directional hit rate | Long-short 5d return |
+| --- | ---: | ---: | ---: | ---: |
+| always_hold | 47.5% | 0.215 | n/a (0 calls) | n/a |
+| aggregator | 46.5% | 0.372 | 50.8% (59 calls) | +0.06 pp |
+
+The 15-agent aggregator is **no better than always predicting HOLD**. Its BUY and SELL calls point the right way about as often as a coin flip. That is the expected result for textbook technical rules on large caps over a 5-day horizon, and it sets the bar the LLM analyst has to clear.
+
+LLM results are written to `evals/results/<model>-<effort>.md` by a full run.
 
 ## Run locally
 
@@ -123,9 +202,14 @@ CI runs unit tests, a PostgreSQL integration test, a real LangGraph concurrency 
 * The worker is deliberately single-process in the default Compose deployment. Row claiming is safe for multiple workers, but automatic recovery of a worker that crashes mid-run is not implemented yet.
 * There is no user authentication, tenant authorization, trading, portfolio accounting, or order execution.
 * External provider availability and free-tier limits are outside this repository's control.
+* The eval set is 200 cases from 10 large caps over one five-year period. Confidence intervals are correspondingly wide, and results may not hold for other assets or market regimes.
+* Anonymisation removes names and dates, but a model could still in principle recognise a distinctive price path. The `price_only` ablation and the comparison with the rule-based agents help bound this; they do not prove it never happens.
+* The analyst runs once per run, sequentially after the aggregate, so it adds its own latency to the run time.
 
 ## Resume claims after CI passes
 
+* Built an evaluation harness for an LLM trading analyst over 200 leakage-controlled historical cases labelled by realised forward returns. It measures schema validity, citation grounding against stored data, calibration (Brier/ECE), cost and latency, with paired bootstrap confidence intervals against a 15-agent rule-based baseline and a trivial baseline. Fill in the headline numbers from `evals/results/` once the full run is done.
+* Added a Claude-backed analyst node to a LangGraph pipeline using structured outputs and a deterministic hallucination check on every cited figure. Each review is persisted with its prompt version, served model, tokens and latency, and analyst failures are isolated so they never affect the audited decision.
 * Engineered a configuration-driven coordination layer executing 15 strategy agents concurrently through LangGraph fan-out and typed shared state, with retries, failure isolation, and quorum-based completion.
 * Built an auditable decision pipeline persisting market snapshots, per-agent outputs, weighted contributions, and aggregation versions in PostgreSQL, enabling deterministic replay of every result.
 * Implemented TTL-bound encrypted in-memory credential handling for two market-data providers and streamed ordered execution events across multiple React Flow sessions through WebSockets with reconnect replay.

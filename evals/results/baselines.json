@@ -1,0 +1,38 @@
+{
+ "cases": 200,
+ "label_mix": {
+  "BUY": 45,
+  "HOLD": 95,
+  "SELL": 60
+ },
+ "model": null,
+ "effort": null,
+ "systems": {
+  "always_hold": {
+   "accuracy": 0.475,
+   "macro_f1": 0.21468926553672316,
+   "directional_hit_rate": null,
+   "directional_calls": 0,
+   "long_short_return_pct": null,
+   "prediction_mix": {
+    "BUY": 0,
+    "HOLD": 200,
+    "SELL": 0
+   }
+  },
+  "aggregator": {
+   "accuracy": 0.465,
+   "macro_f1": 0.37233889959602645,
+   "directional_hit_rate": 0.5084745762711864,
+   "directional_calls": 59,
+   "long_short_return_pct": 0.05634373464373458,
+   "prediction_mix": {
+    "BUY": 22,
+    "HOLD": 141,
+    "SELL": 37
+   }
+  }
+ },
+ "comparisons": {},
+ "per_case": {}
+}

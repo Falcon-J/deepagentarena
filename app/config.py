@@ -13,6 +13,11 @@ class Settings(BaseSettings):
     agent_timeout_seconds: float = 5.0
     agent_max_attempts: int = 2
     credential_ttl_seconds: int = 900
+    # Optional LLM analyst. Off by default so the default path needs no credentials.
+    analyst_enabled: bool = False
+    analyst_model: str = "claude-opus-5-5"
+    analyst_effort: str = "low"
+    analyst_timeout_seconds: float = 120.0
 
     @property
     def cors_origin_list(self) -> list[str]:

@@ -11,8 +11,9 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Send
 
 from app.aggregation import QuorumNotReachedError, aggregate_signals
+from app.analyst.client import Analyst, AnalystReview
 from app.config import Settings
-from app.domain import AgentConfig, AgentFailure, AgentSignal, AgentStatus, MarketSnapshot
+from app.domain import AgentConfig, AgentFailure, AgentSignal, AgentStatus, ArenaDecision, MarketSnapshot
 from app.repository import RunRepository
 from app.strategies.base import Strategy
 from app.strategies.registry import STRATEGIES
@@ -24,6 +25,7 @@ class ArenaState(TypedDict, total=False):
     agents: list[AgentConfig]
     signals: Annotated[list[AgentSignal], operator.add]
     failures: Annotated[list[AgentFailure], operator.add]
+    decision: ArenaDecision
 
 
 class AgentState(TypedDict):
@@ -38,19 +40,31 @@ class ArenaOrchestrator:
         repository: RunRepository,
         settings: Settings,
         strategies: dict[str, Strategy] | None = None,
+        analyst: Analyst | None = None,
     ) -> None:
         self.repository = repository
         self.settings = settings
         self.strategies = strategies or STRATEGIES
+        self.analyst = analyst
         self.graph = self._build_graph()
 
     def _build_graph(self):
         builder = StateGraph(ArenaState)
         builder.add_node("execute_agent", self._execute_agent)
         builder.add_node("aggregate", self._aggregate)
+        builder.add_node("finalize", self._finalize)
         builder.add_conditional_edges(START, self._dispatch_agents, ["execute_agent"])
         builder.add_edge("execute_agent", "aggregate")
-        builder.add_edge("aggregate", END)
+        if self.analyst is not None:
+            # The analyst sits between the deterministic aggregate and run
+            # completion, so its review is stored before clients see the run
+            # finish. It is advisory: it never changes the aggregate decision.
+            builder.add_node("analyst", self._review)
+            builder.add_edge("aggregate", "analyst")
+            builder.add_edge("analyst", "finalize")
+        else:
+            builder.add_edge("aggregate", "finalize")
+        builder.add_edge("finalize", END)
         return builder.compile()
 
     def _dispatch_agents(self, state: ArenaState):
@@ -123,7 +137,29 @@ class ArenaOrchestrator:
             state["agents"],
             failed_agents=len(state.get("failures", [])),
         )
-        await self.repository.complete_run(state["run_id"], decision)
+        return {"decision": decision}
+
+    async def _review(self, state: ArenaState) -> dict:
+        assert self.analyst is not None
+        started = monotonic()
+        try:
+            review = await asyncio.wait_for(
+                self.analyst.review(state["snapshot"], state.get("signals", []), "with_agents"),
+                timeout=self.settings.analyst_timeout_seconds,
+            )
+        except Exception as exc:  # the analyst must never fail the run
+            review = AnalystReview(
+                model=self.analyst.model,
+                prompt_version="unknown",
+                status="FAILED",
+                error=f"{type(exc).__name__}: {exc}"[:500],
+                latency_ms=int((monotonic() - started) * 1000),
+            )
+        await self.repository.record_analyst_review(state["run_id"], review)
+        return {}
+
+    async def _finalize(self, state: ArenaState) -> dict:
+        await self.repository.complete_run(state["run_id"], state["decision"])
         return {}
 
     async def run(self, run_id: str) -> None:

@@ -69,9 +69,31 @@ export function createGraph(run) {
       subtitle: run.final_score == null ? 'Waiting for quorum' : `Score ${run.final_score}`,
       status: run.status === 'COMPLETED' ? 'COMPLETED' : run.status === 'FAILED' ? 'FAILED' : run.status,
       error: run.error_message,
-      hasSource: false,
+      hasSource: Boolean(run.analyst),
     },
   });
+
+  if (run.analyst) {
+    const review = run.analyst;
+    const grounding = review.grounding;
+    nodes.push({
+      id: 'analyst',
+      type: 'arena',
+      position: { x: 1560, y: 350 },
+      data: {
+        kind: 'analyst',
+        title: review.signal ? `LLM: ${review.signal}` : 'LLM analyst',
+        subtitle: grounding
+          ? `Grounded ${grounding.grounded}/${grounding.total} · confidence ${review.confidence}`
+          : review.model,
+        status: review.status === 'COMPLETED' ? 'COMPLETED' : 'FAILED',
+        reason: review.rationale,
+        error: review.error_message,
+        hasSource: false,
+      },
+    });
+    edges.push({ id: 'aggregator-analyst', source: 'aggregator', target: 'analyst' });
+  }
 
   return { nodes, edges };
 }

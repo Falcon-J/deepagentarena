@@ -101,6 +101,29 @@ class DecisionContributionRow(Base):
     aggregation_version: Mapped[str] = mapped_column(String(20), nullable=False)
 
 
+class AnalystReviewRow(Base):
+    """One LLM review per run, stored with everything needed to audit it later."""
+
+    __tablename__ = "analyst_reviews"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    run_id: Mapped[str] = mapped_column(ForeignKey("runs.id", ondelete="CASCADE"), unique=True, index=True)
+    model: Mapped[str] = mapped_column(String(80), nullable=False)
+    served_by: Mapped[str | None] = mapped_column(String(80))
+    prompt_version: Mapped[str] = mapped_column(String(40), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    signal: Mapped[str | None] = mapped_column(String(10))
+    confidence: Mapped[Decimal | None] = mapped_column(Numeric(8, 4))
+    rationale: Mapped[str | None] = mapped_column(Text)
+    citations: Mapped[list | None] = mapped_column(JSON)
+    grounding: Mapped[dict | None] = mapped_column(JSON)
+    input_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    output_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    latency_ms: Mapped[int] = mapped_column(Integer, default=0)
+    error_message: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
 class RunEventRow(Base):
     __tablename__ = "run_events"
     __table_args__ = (UniqueConstraint("run_id", "sequence"),)

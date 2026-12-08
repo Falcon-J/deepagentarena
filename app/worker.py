@@ -18,7 +18,13 @@ async def run_worker() -> None:
     database = Database(settings)
     await database.create_schema()
     repository = RunRepository(database.sessions)
-    orchestrator = ArenaOrchestrator(repository, settings)
+    analyst = None
+    if settings.analyst_enabled:
+        from app.analyst.client import ClaudeAnalyst
+
+        analyst = ClaudeAnalyst(model=settings.analyst_model, effort=settings.analyst_effort)
+        logger.info("analyst_enabled model=%s effort=%s", settings.analyst_model, settings.analyst_effort)
+    orchestrator = ArenaOrchestrator(repository, settings, analyst=analyst)
     logger.info("worker_started")
     try:
         while True:
